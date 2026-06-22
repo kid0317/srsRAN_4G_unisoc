@@ -32,3 +32,5 @@ Thumbs.db
 
 coverity-mcp-server/__pycache__/
 tests/__pycache__/
+demo/cell_gain/build/
+demo/cell_gain/build-cov/

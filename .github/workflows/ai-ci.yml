@@ -1,0 +1,145 @@
+name: AI CI Pipeline — cell_gain
+
+on:
+  pull_request:
+    paths:
+      - 'demo/cell_gain/**'
+      - 'srsenb/src/enb/gain_control.h'
+
+jobs:
+  # Job 1：AI Code Review（claude 分析 PR diff）
+  ai-code-review:
+    name: AI Code Review
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Generate diff
+        run: git diff ${{ github.event.pull_request.base.sha }} > /tmp/pr.diff
+      - name: AI Review
+        run: |
+          claude --print "
+          对以下 C++ 代码变更做 Code Review。
+          扮演三个角色（业务正确性/运行时安全/可维护性），
+          每个找出最值得修的问题，评级 PASS/WARN/BLOCK。
+          $(cat /tmp/pr.diff)
+          " > ai_review.md
+      - uses: actions/upload-artifact@v4
+        with: { name: ai-review, path: ai_review.md }
+
+  # Job 2：AI 安全扫描（白名单绕过 / 参数注入 / 审计完整性）
+  ai-security-scan:
+    name: AI Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Generate diff
+        run: git diff ${{ github.event.pull_request.base.sha }} > /tmp/pr.diff
+      - name: AI Security Analysis
+        run: |
+          claude --print "
+          对 cell_gain 功能做深度安全检查：
+          风险点 1（参数注入）：gain_db 输入解析未做 bounds check
+          风险点 2（白名单绕过）：校验是否在可信层；文件权限是否 root-only
+          风险点 3（权限越权）：调用 cmd_cell_gain 是否需要认证
+          风险点 4（审计完整性）：失败路径有无审计缺漏
+          对每个风险点给出：风险等级（CRITICAL/HIGH/MEDIUM/LOW）+ 具体修复建议
+          代码变更如下：
+          $(cat /tmp/pr.diff)
+          " > security_report.md
+      - uses: actions/upload-artifact@v4
+        with: { name: security-report, path: security_report.md }
+
+  # Job 3：单测 + AI 失败分析
+  build-and-test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps
+        run: sudo apt-get install -y libgtest-dev libgmock-dev
+      - name: Build
+        run: |
+          cd demo/cell_gain
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build
+      - name: Run tests
+        run: |
+          cd demo/cell_gain
+          ./build/test_cell_gain --gtest_output=xml:test_results.xml 2>&1 | tee test_output.txt
+      - name: AI Failure Analysis (on failure)
+        if: failure()
+        run: |
+          claude --print "
+          以下是 C++ 单元测试失败日志，请分析根因并给出修复建议：
+          $(cat demo/cell_gain/test_output.txt)
+          " > failure_analysis.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: |
+            demo/cell_gain/test_results.xml
+            demo/cell_gain/test_output.txt
+
+  # Job 4：覆盖率门控（≥70% 才允许合并）
+  coverage-gate:
+    name: Coverage Gate (≥70%)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps
+        run: sudo apt-get install -y libgtest-dev libgmock-dev lcov
+      - name: Build with coverage
+        run: |
+          cd demo/cell_gain
+          cmake -S . -B build-cov -DENABLE_COVERAGE=ON
+          cmake --build build-cov
+      - name: Run tests and collect coverage
+        run: |
+          cd demo/cell_gain
+          ./build-cov/test_cell_gain
+          lcov --capture --directory build-cov --output-file coverage.info \
+               --exclude '*/test_cell_gain*' --exclude '/usr/*'
+          lcov --summary coverage.info 2>&1 | tee coverage_summary.txt
+      - name: Enforce coverage gate
+        run: |
+          COVERAGE=$(grep -oP 'lines......: \K[\d.]+' demo/cell_gain/coverage_summary.txt | head -1)
+          echo "Line coverage: ${COVERAGE}%"
+          awk "BEGIN { if (${COVERAGE} < 70) { print \"FAIL: coverage ${COVERAGE}% < 70%\"; exit 1 } }"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report
+          path: demo/cell_gain/coverage_summary.txt
+
+  # 综合报告（依赖所有 Job 完成后）
+  ai-final-report:
+    name: AI Final Report
+    runs-on: ubuntu-latest
+    needs: [ai-code-review, ai-security-scan, build-and-test, coverage-gate]
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: artifacts }
+      - name: Generate final report
+        run: |
+          claude --print "
+          基于以下 AI CI 各 Job 产出，生成简洁的综合准出报告（Markdown）：
+          1. Code Review 报告：$(cat artifacts/ai-review/ai_review.md 2>/dev/null || echo '未生成')
+          2. 安全扫描报告：$(cat artifacts/security-report/security_report.md 2>/dev/null || echo '未生成')
+          3. 测试结果：${{ needs.build-and-test.result }}
+          4. 覆盖率门控：${{ needs.coverage-gate.result }}
+
+          格式：第一段结论（APPROVE/BLOCK）/ 第二段发现摘要 / 第三段必须修复项
+          " > final_report.md
+          cat final_report.md
+      - name: Post to PR
+        if: github.event_name == 'pull_request'
+        run: |
+          gh pr comment ${{ github.event.pull_request.number }} \
+            --body "$(cat final_report.md)"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
